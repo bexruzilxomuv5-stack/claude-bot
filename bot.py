@@ -1098,6 +1098,30 @@ async def post_init(app: Application) -> None:
     except Exception:
         log.exception("Menyu o'rnatishda xato")
 
+    # Render tekin tarifida server 15 daqiqa so'rov kelmasa uxlaydi.
+    # Bot har 10 daqiqada o'z manziliga murojaat qilib, serverni uyg'oq tutadi.
+    public_url = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")
+    if os.getenv("PORT") and public_url and os.getenv("KEEP_ALIVE", "1") == "1":
+        app.bot_data["keep_alive"] = asyncio.create_task(keep_alive(public_url))
+
+
+async def keep_alive(url: str, every: int = 600) -> None:
+    import urllib.error
+    import urllib.request
+
+    def ping():
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "keep-alive"}), timeout=30)
+        except urllib.error.HTTPError:
+            pass  # 404 ham bo'ladi - muhimi so'rov serverga yetib bordi
+
+    while True:
+        await asyncio.sleep(every)
+        try:
+            await asyncio.to_thread(ping)
+        except Exception as e:
+            log.warning("keep-alive xatosi: %s", e)
+
 
 def main() -> None:
     if not TELEGRAM_BOT_TOKEN:
