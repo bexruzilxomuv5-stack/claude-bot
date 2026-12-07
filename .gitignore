@@ -1,0 +1,9 @@
+.env
+data/
+bot.log
+__pycache__/
+*.pyc
+logo/_preview_*
+deploy/claudebot_key
+deploy/claudebot_key.pub
+.claude/

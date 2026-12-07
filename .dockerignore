@@ -1,0 +1,8 @@
+.env
+data/
+bot.log
+logo/
+deploy/
+__pycache__/
+*.ps1
+*.bat

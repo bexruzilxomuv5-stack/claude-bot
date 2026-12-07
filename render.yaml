@@ -1,0 +1,21 @@
+# Render.com uchun sozlama (Blueprint). Tekin tarif, Frankfurt.
+# Maxfiy qiymatlar (token, API kalit) bu yerda YO'Q - ularni Render saytida kiritasiz.
+services:
+  - type: web
+    name: claude-bot
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DATA_DIR
+        value: /tmp/claude-bot-data
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ALLOWED_USERS
+        sync: false
