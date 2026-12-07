@@ -64,7 +64,17 @@ if sys.stderr is None or sys.stdout is None:
 load_dotenv(BASE_DIR / ".env")
 
 # ---------------------------------------------------------------- sozlamalar
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+# Nusxalashda tushib qolgan bo'sh joy, yangi qator, qo'shtirnoq yoki "=" ni olib tashlaymiz
+def _clean_secret(value: str | None) -> str:
+    import re as _re
+
+    v = _re.sub(r"\s+", "", value or "").strip("\"'")
+    return v.lstrip("=")
+
+
+TELEGRAM_BOT_TOKEN = _clean_secret(os.getenv("TELEGRAM_BOT_TOKEN")) or None
+if os.getenv("ANTHROPIC_API_KEY"):
+    os.environ["ANTHROPIC_API_KEY"] = _clean_secret(os.getenv("ANTHROPIC_API_KEY"))
 SMART_MODEL = os.getenv("SMART_MODEL", "claude-sonnet-5-5")
 FAST_MODEL = os.getenv("FAST_MODEL", "claude-haiku-5-5")
 SMART_EFFORT = os.getenv("SMART_EFFORT", "medium")
