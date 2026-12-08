@@ -201,7 +201,8 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("claude-bot")
 
-client = anthropic.AsyncAnthropic()
+client = anthropic.AsyncAnthropic(timeout=180.0, max_retries=2)
+TURN_TIMEOUT = 300  # bitta javob uchun eng ko'p vaqt (soniya); oshsa - xabar beriladi, bot tiqilib qolmaydi
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 # ------------------------------------------------------------ holat va saqlash
@@ -418,7 +419,8 @@ async def deliver(reply_to: Message, placeholder: Message, md_text: str) -> None
 
 
 async def keep_typing(bot, chat_id: int, stop: asyncio.Event) -> None:
-    while not stop.is_set():
+    deadline = time.monotonic() + TURN_TIMEOUT + 30
+    while not stop.is_set() and time.monotonic() < deadline:
         try:
             await bot.send_chat_action(chat_id, ChatAction.TYPING)
         except Exception:
@@ -650,7 +652,9 @@ async def handle_turn(message: Message, context: ContextTypes.DEFAULT_TYPE, cont
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(keep_typing(context.bot, chat_id, stop_typing))
         placeholder = await message.reply_text("💭 O'ylayapman…", do_quote=False)
-        try:
+        hist_len = len(histories.get(chat_id, []))
+
+        async def work():
             outbox: list = []
             answer = await run_turn(chat_id, content, user_text, has_attachment, placeholder, outbox)
             await deliver(message, placeholder, answer)
@@ -660,9 +664,19 @@ async def handle_turn(message: Message, context: ContextTypes.DEFAULT_TYPE, cont
                 spoken = speech_text(answer)
                 if spoken and len(spoken) <= 2500:
                     try:
-                        await message.chat.send_voice(await synthesize(spoken))
+                        await message.chat.send_voice(await asyncio.wait_for(synthesize(spoken), 90))
                     except Exception:
                         log.exception("Ovozli javob yaratilmadi")
+
+        try:
+            # Hech bir so'rov abadiy osilib qolmasin: vaqt tugasa - xabar, navbat bo'shaydi
+            await asyncio.wait_for(work(), TURN_TIMEOUT)
+        except asyncio.TimeoutError:
+            log.error("Javob %s soniyada tugamadi (chat=%s) - bekor qilindi", TURN_TIMEOUT, chat_id)
+            h = histories.get(chat_id, [])
+            del h[hist_len:]  # yarim qolgan bosqichni tarixdan olib tashlaymiz
+            await safe_edit(placeholder, "⏱ Javob juda uzoq cho'zildi va to'xtatildi. Qayta yozib ko'ring "
+                                         "(murakkab so'rov bo'lsa, uni qismlarga bo'lib so'rang).")
         except Exception:
             log.exception("Javob berishda kutilmagan xato")
             await safe_edit(placeholder, "⚠️ Kutilmagan xato yuz berdi. Qayta urinib ko'ring.")

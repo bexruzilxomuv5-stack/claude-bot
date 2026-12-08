@@ -37,8 +37,9 @@ GRAY = (110, 106, 100)
 
 # =================================================================== OVOZ
 def _ffmpeg(*args: str) -> None:
-    subprocess.run([FFMPEG, "-y", "-loglevel", "error", *args], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    # stdin=DEVNULL: ffmpeg klaviaturadan buyruq kutib osilib qolmasin; timeout - har ehtimolga qarshi
+    subprocess.run([FFMPEG, "-y", "-nostdin", "-loglevel", "error", *args], check=True,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
 
 
 def _transcribe_sync(data: bytes, suffix: str) -> str:
@@ -51,6 +52,7 @@ def _transcribe_sync(data: bytes, suffix: str) -> str:
             f.write(data)
         _ffmpeg("-i", src, "-vn", "-ar", "16000", "-ac", "1", wav)
         r = sr.Recognizer()
+        r.operation_timeout = 30  # Google javob bermasa abadiy kutib qolmasin
         with sr.AudioFile(wav) as s:
             audio = r.record(s)
     best = ""
@@ -61,12 +63,14 @@ def _transcribe_sync(data: bytes, suffix: str) -> str:
                 return text
         except sr.UnknownValueError:
             continue
+        except sr.RequestError:
+            break  # tarmoq/xizmat xatosi - boshqa tillarni urinib o'tirmaymiz
     return best
 
 
 async def transcribe(data: bytes, suffix: str = ".ogg") -> str:
     """Ovozli xabar / audio / video ichidagi gapni matnga o'giradi ('' - tushunilmadi)."""
-    return await asyncio.to_thread(_transcribe_sync, data, suffix)
+    return await asyncio.wait_for(asyncio.to_thread(_transcribe_sync, data, suffix), 150)
 
 
 def clean_for_speech(md: str) -> str:
@@ -100,7 +104,7 @@ async def synthesize(text: str) -> bytes:
     with tempfile.TemporaryDirectory() as d:
         mp3 = os.path.join(d, "v.mp3")
         ogg = os.path.join(d, "v.ogg")
-        await edge_tts.Communicate(text, pick_voice(text)).save(mp3)
+        await asyncio.wait_for(edge_tts.Communicate(text, pick_voice(text)).save(mp3), 60)
         await asyncio.to_thread(_ffmpeg, "-i", mp3, "-c:a", "libopus", "-b:a", "48k", ogg)
         with open(ogg, "rb") as f:
             return f.read()
