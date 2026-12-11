@@ -9,3 +9,4 @@ SpeechRecognition>=3.10
 imageio-ffmpeg>=0.5
 matplotlib>=3.8
 qrcode[pil]>=7.4
+pypdf>=4.0

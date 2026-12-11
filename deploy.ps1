@@ -23,7 +23,7 @@ if (-not $Key -and (Test-Path "deploy\claudebot_key")) { $Key = "deploy\claudebo
 $sshOpts = @("-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=30")
 if ($Key) { $sshOpts += @("-i", $Key) }
 
-foreach ($f in @("bot.py", "formatting.py", "tools.py", "media.py", "requirements.txt", ".env", "deploy\install_vps.sh")) {
+foreach ($f in @("bot.py", "formatting.py", "tools.py", "media.py", "library.py", "requirements.txt", ".env", "deploy\install_vps.sh")) {
     if (-not (Test-Path $f)) { throw "$f topilmadi" }
 }
 
@@ -32,7 +32,7 @@ ssh @sshOpts $target "mkdir -p ~/$upload/data"
 if ($LASTEXITCODE -ne 0) { throw "Serverga ulanib bo'lmadi. IP, foydalanuvchi nomi va SSH kalitni tekshiring." }
 
 Write-Host "==> 2/3 Fayllar yuklanmoqda..." -ForegroundColor Cyan
-scp @sshOpts bot.py formatting.py tools.py media.py requirements.txt .env deploy/install_vps.sh "${target}:~/$upload/"
+scp @sshOpts bot.py formatting.py tools.py media.py library.py requirements.txt .env deploy/install_vps.sh "${target}:~/$upload/"
 if ($LASTEXITCODE -ne 0) { throw "Fayllarni yuklab bo'lmadi" }
 if (Test-Path "data\chats.json") { scp @sshOpts data/chats.json "${target}:~/$upload/data/" }
 

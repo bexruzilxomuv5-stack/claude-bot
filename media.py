@@ -727,6 +727,59 @@ MEDIA_TOOLS = [
     },
 ]
 
+# Kutubxonaga avtomatik saqlanadigan asboblar: mavzu (library_topic) ixtiyoriy maydon
+LIBRARY_SAVED_TOOLS = {"create_table_image", "create_excel", "create_word_document", "create_presentation",
+                       "create_chart", "create_file"}
+for _t in MEDIA_TOOLS:
+    if _t["name"] in LIBRARY_SAVED_TOOLS:
+        _t["input_schema"]["properties"]["library_topic"] = {
+            "type": "string",
+            "description": "Library topic to file this under, short, in the user's language "
+                           "(e.g. Serverlar, Mashinalar, Telefonlar, Narxlar, Hujjatlar). Always set it.",
+        }
+
+
+def _rows_to_md(headers: list, rows: list) -> str:
+    h = [str(x) for x in headers]
+    lines = ["| " + " | ".join(h) + " |", "|" + "---|" * len(h)]
+    lines += ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
+    return "\n".join(lines)
+
+
+def _library_text(name: str, args: dict) -> str:
+    """Kutubxonada saqlanadigan matn (bot keyin shundan o'qib javob beradi)."""
+    try:
+        if name == "create_table_image":
+            return (_s(args, "title") + "\n\n" + _rows_to_md(args.get("headers") or [], args.get("rows") or [])
+                    + ("\n\n" + _s(args, "note") if _s(args, "note") else ""))
+        if name == "create_excel":
+            return "\n\n".join(f"## {sh.get('name', '')}\n" + _rows_to_md((sh.get("rows") or [[]])[0], (sh.get("rows") or [])[1:])
+                               for sh in args.get("sheets") or [] if isinstance(sh, dict))
+        if name == "create_word_document":
+            return _s(args, "title") + "\n\n" + _s(args, "markdown")
+        if name == "create_presentation":
+            parts = [_s(args, "title"), _s(args, "subtitle")]
+            for sl in args.get("slides") or []:
+                if isinstance(sl, dict):
+                    parts.append("## " + str(sl.get("title", "")) + "\n" + "\n".join("- " + str(b) for b in sl.get("bullets") or []))
+            return "\n\n".join(p for p in parts if p)
+        if name == "create_chart":
+            series = args.get("series") or []
+            return _s(args, "title") + "\n\n" + _rows_to_md(["", *[s.get("name", "") for s in series]],
+                                                            [[lbl, *[(s.get("values") or [None] * 99)[i] if i < len(s.get("values") or []) else "" for s in series]]
+                                                             for i, lbl in enumerate(args.get("labels") or [])])
+        if name == "create_file":
+            return _s(args, "content")[:60_000]
+    except Exception:
+        pass
+    return ""
+
+
+def _library_meta(name: str, args: dict, title: str) -> dict:
+    return {"topic": _s(args, "library_topic") or "Boshqa", "title": title, "text": _library_text(name, args),
+            "kind": "table" if name in ("create_table_image", "create_excel") else "document"}
+
+
 MEDIA_STATUS = {
     "generate_image": "🎨 Rasm chizyapman…",
     "create_presentation": "📊 Prezentatsiya tayyorlayapman…",
@@ -768,7 +821,8 @@ async def run_media_tool(name: str, args: dict, outbox: list) -> tuple[str, bool
                     s["bullets"] = []
             data, n_img = await create_presentation(_s(args, "title", "Prezentatsiya"), _s(args, "subtitle"), slides)
             fn = safe_filename(_s(args, "filename"), ".pptx")
-            outbox.append({"kind": "document", "data": data, "filename": fn})
+            outbox.append({"kind": "document", "data": data, "filename": fn,
+                           "library": _library_meta(name, args, _s(args, "title") or fn)})
             asked = sum(1 for s in slides if str(s.get("image_prompt") or "").strip())
             img_note = (f" Illustrations were added to {n_img} slide(s)" +
                         (f" (the free image service only managed {n_img} of {asked} requested)" if n_img < asked else "")
@@ -782,7 +836,8 @@ async def run_media_tool(name: str, args: dict, outbox: list) -> tuple[str, bool
                 raise ValueError("markdown is required")
             data = await asyncio.to_thread(_build_docx, _s(args, "title"), md)
             fn = safe_filename(_s(args, "filename"), ".docx")
-            outbox.append({"kind": "document", "data": data, "filename": fn})
+            outbox.append({"kind": "document", "data": data, "filename": fn,
+                           "library": _library_meta(name, args, _s(args, "title") or fn)})
             return f"Word document '{fn}' created and sent as a file.", False
 
         if name == "create_excel":
@@ -791,7 +846,8 @@ async def run_media_tool(name: str, args: dict, outbox: list) -> tuple[str, bool
                 raise ValueError("sheets must be a non-empty list")
             data = await asyncio.to_thread(_build_xlsx, sheets)
             fn = safe_filename(_s(args, "filename"), ".xlsx")
-            outbox.append({"kind": "document", "data": data, "filename": fn})
+            outbox.append({"kind": "document", "data": data, "filename": fn,
+                           "library": _library_meta(name, args, fn.rsplit(".", 1)[0].replace("_", " "))})
             return f"Excel file '{fn}' created and sent.", False
 
         if name == "create_chart":
@@ -801,7 +857,7 @@ async def run_media_tool(name: str, args: dict, outbox: list) -> tuple[str, bool
             data = await asyncio.to_thread(
                 _build_chart, _s(args, "kind", "bar"), _s(args, "title"), args.get("labels") or [],
                 series, _s(args, "x_label"), _s(args, "y_label"))
-            outbox.append({"kind": "photo", "data": data})
+            outbox.append({"kind": "photo", "data": data, "library": _library_meta(name, args, _s(args, "title") or "Grafik")})
             return "Chart created and sent as an image.", False
 
         if name == "create_table_image":
@@ -813,8 +869,9 @@ async def run_media_tool(name: str, args: dict, outbox: list) -> tuple[str, bool
             hc = args.get("highlight_col", 0)
             hc = hc if isinstance(hc, int) else 0
             data = await asyncio.to_thread(_build_table_image, _s(args, "title"), headers, rows, hc, _s(args, "note"))
-            outbox.append({"kind": "photo", "data": data})
-            return "Comparison table image created and sent. Don't repeat the whole table as text.", False
+            outbox.append({"kind": "photo", "data": data, "library": _library_meta(name, args, _s(args, "title") or "Jadval")})
+            return ("Comparison table image created, sent, and saved to the user's library. "
+                    "Don't repeat the whole table as text."), False
 
         if name == "create_qr_code":
             content = _s(args, "content")
@@ -829,7 +886,8 @@ async def run_media_tool(name: str, args: dict, outbox: list) -> tuple[str, bool
             if len(content) > 2_000_000:
                 raise ValueError("file too large")
             fn = safe_filename(_s(args, "filename"), ".txt")
-            outbox.append({"kind": "document", "data": content.encode("utf-8"), "filename": fn})
+            outbox.append({"kind": "document", "data": content.encode("utf-8"), "filename": fn,
+                           "library": _library_meta(name, args, fn)})
             return f"File '{fn}' sent to the user.", False
 
         if name == "send_voice":

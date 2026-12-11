@@ -9,7 +9,7 @@ SRC_DIR="${1:-$(cd "$(dirname "$0")" && pwd)}"
 APP_DIR=/opt/claude-bot
 APP_USER=botsvc
 SERVICE=claude-bot
-FILES="bot.py formatting.py tools.py media.py requirements.txt .env"
+FILES="bot.py formatting.py tools.py media.py library.py requirements.txt .env"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Bu skriptni root sifatida ishga tushiring (sudo bash install_vps.sh)"; exit 1

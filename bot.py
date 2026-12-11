@@ -31,7 +31,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ChatType, ParseMode
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -53,7 +53,13 @@ from media import (
 )
 from tools import OFFICE_EXTRACTORS, TOOLS as CUSTOM_TOOLS, run_tool
 
+from library import LIBRARY, LIBRARY_STATUS, LIBRARY_TOOLS, run_library_tool, topic_icon
+
 MEDIA_TOOL_NAMES = {t["name"] for t in MEDIA_TOOLS}
+LIBRARY_TOOL_NAMES = {t["name"] for t in LIBRARY_TOOLS}
+import contextvars
+# Joriy so'rovning (bot, chat_id) si - asboblar kutubxonaga murojaat qilishi uchun
+TURN_CTX: contextvars.ContextVar = contextvars.ContextVar("turn_ctx", default=None)
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -110,9 +116,10 @@ SMART_TOOLS = [
         # moslash tizim ko'rsatmasidagi manbalar ro'yxati orqali qilinadi.
     },
     {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 3},
-] + [dict(t, eager_input_streaming=True) for t in CUSTOM_TOOLS + MEDIA_TOOLS]
+] + [dict(t, eager_input_streaming=True) for t in CUSTOM_TOOLS + MEDIA_TOOLS + LIBRARY_TOOLS]
 TOOL_STATUS = {
     **MEDIA_STATUS,
+    **LIBRARY_STATUS,
     "web_search": "🔎 Internetdan qidiryapman…",
     "web_fetch": "🌐 Sahifani o'qiyapman…",
     "get_exchange_rates": "💱 Markaziy bank kursini olyapman…",
@@ -177,11 +184,16 @@ Capabilities:
 - You can CREATE things with tools, and the results are sent to the user automatically right after your reply:
   generate_image (draw pictures), create_presentation (.pptx), create_word_document (.docx), create_excel (.xlsx), create_chart (graphs), create_table_image (comparison tables), create_qr_code, create_file (code or any text file), send_voice (speak a reply as a voice message).
   When the user asks for one of these, call the tool - don't just describe what you would make, and don't paste the whole content into the chat as well. After the tool succeeds, reply with one or two short sentences (what you made, and offer a tweak).
-- You cannot create or edit videos, edit the user's own photos, or set reminders; say so plainly if asked and suggest an alternative."""
+- You cannot create or edit videos, edit the user's own photos, or set reminders; say so plainly if asked and suggest an alternative.
+
+Library (kutubxona / biblioteka):
+- Each user has a personal library organised by topics (e.g. Serverlar, Mashinalar, Telefonlar, Narxlar). Comparison tables, Excel, Word, presentations, charts and files you create are saved there automatically: always set library_topic on those tools to a short topic in the user's language, reusing an existing topic name when it fits. Files the user uploads are saved too.
+- When the user asks about the library or their saved data, or a question could be answered from it (their own price lists, specs, earlier comparisons), use library_list and library_read and answer from that content, saying it comes from their library. Use library_save_note when they ask to save something, library_update to rename/move, and library_delete only on a clear request.
+- The user can browse the library with the /kutubxona command (topic buttons); mention it when helpful."""
 
 ROUTER_PROMPT = """You route chat messages to one of two AI models.
 "simple": greetings, small talk, thanks, short factual questions with stable answers, quick translations of a sentence, simple rewrites, casual chatting.
-"hard": creating anything (pictures/images/drawings, presentations/slides, Word documents, Excel tables, charts, comparison tables, QR codes, files, voice replies), servers/hosting/IT/networking/hardware questions, any comparison (solishtirma), coding, math, logic, analysis, long or careful writing, planning, step-by-step explanations, comparing options, advice on important decisions, anything needing up-to-date information from the internet (news, prices, exchange rates, weather, recent events, "today", "now"), or anything where mistakes would matter.
+"hard": creating anything (pictures/images/drawings, presentations/slides, Word documents, Excel tables, charts, comparison tables, QR codes, files, voice replies), the user's library (kutubxona/biblioteka, saved tables or files), servers/hosting/IT/networking/hardware questions, any comparison (solishtirma), coding, math, logic, analysis, long or careful writing, planning, step-by-step explanations, comparing options, advice on important decisions, anything needing up-to-date information from the internet (news, prices, exchange rates, weather, recent events, "today", "now"), or anything where mistakes would matter.
 Messages are often written in informal Uzbek/Russian with typos (e.g. "prezentatsya qib ber", "dolar kursi", "srvr solishtir"); judge by the intended meaning.
 When unsure, choose "hard"."""
 
@@ -337,6 +349,7 @@ def main_keyboard(mode: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [b("🤖 Avto", "auto"), b("🧠 Sonnet", "sonnet"), b("⚡ Haiku", "haiku")],
+            [InlineKeyboardButton("📚 Kutubxona", callback_data="lib:home")],
             [InlineKeyboardButton("🧹 Yangi suhbat", callback_data="new"),
              InlineKeyboardButton("💰 Sarf", callback_data="stats")],
         ]
@@ -451,6 +464,11 @@ def build_request(model: str, messages: list) -> dict:
 
 
 async def dispatch_tool(name: str, args, outbox: list) -> tuple[str, bool]:
+    if name in LIBRARY_TOOL_NAMES:
+        ctx = TURN_CTX.get()
+        if not ctx:
+            return "Library is not available here.", True
+        return await run_library_tool(ctx[0], ctx[1], name, args)
     if name in MEDIA_TOOL_NAMES:
         return await run_media_tool(name, args, outbox)
     return await run_tool(name, args)
@@ -568,6 +586,14 @@ async def run_turn(chat_id: int, content: list, user_text: str, has_attachment: 
     if last_date.get(chat_id) != today:
         last_date[chat_id] = today
         notes.append(f"today's date is {today}")
+    ctx = TURN_CTX.get()
+    if ctx:
+        try:
+            lib_note = await LIBRARY.summary_note(ctx[0], chat_id)
+            if lib_note:
+                notes.append(lib_note)
+        except Exception:
+            log.exception("Kutubxona eslatmasi olinmadi")
     if notes:
         content = [{"type": "text", "text": f"(Context: {'; '.join(notes)}.)"}] + content
 
@@ -619,11 +645,23 @@ async def send_outbox(message: Message, outbox: list) -> None:
     for item in outbox:
         try:
             if item["kind"] == "photo":
-                await message.chat.send_photo(item["data"])
+                sent = await message.chat.send_photo(item["data"])
+                file_id = sent.photo[-1].file_id if sent.photo else None
             elif item["kind"] == "voice":
                 await message.chat.send_voice(item["data"])
+                continue
             else:
-                await message.chat.send_document(item["data"], filename=item.get("filename", "fayl"))
+                sent = await message.chat.send_document(item["data"], filename=item.get("filename", "fayl"))
+                file_id = sent.document.file_id if sent.document else None
+            lib = item.get("library")
+            if lib:
+                try:
+                    it = await LIBRARY.add(message.get_bot(), message.chat_id, title=lib["title"], topic=lib["topic"],
+                                           kind=lib["kind"] if item["kind"] != "photo" else "photo" if lib["kind"] != "table" else "table",
+                                           file_id=file_id, filename=item.get("filename"), text=lib.get("text"))
+                    log.info("Kutubxonaga saqlandi: #%s %s / %s", it["id"], it["topic"], it["title"])
+                except Exception:
+                    log.exception("Kutubxonaga saqlab bo'lmadi")
         except Exception:
             log.exception("Faylni yuborishda xato")
             await message.chat.send_message("⚠️ Tayyorlangan faylni yuborib bo'lmadi. Qayta so'rab ko'ring.")
@@ -648,6 +686,7 @@ async def handle_turn(message: Message, context: ContextTypes.DEFAULT_TYPE, cont
         who = "your earlier message" if r.from_user and r.from_user.is_bot else "this message"
         content = [{"type": "text", "text": f"(The user is replying to {who}: «{quoted}»)"}] + content
 
+    TURN_CTX.set((context.bot, chat_id))
     async with locks[chat_id]:
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(keep_typing(context.bot, chat_id, stop_typing))
@@ -830,8 +869,134 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif data == "stats":
         await q.answer()
         await q.message.chat.send_message(stats_text(), parse_mode=ParseMode.HTML)
+    elif data.startswith("lib:"):
+        await on_library_button(q, context, data)
     else:
         await q.answer()
+
+
+# ----------------------------------------------------------------- kutubxona
+def _btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=data[:64])
+
+
+async def library_home(bot, chat_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    topics = await LIBRARY.topics(bot, chat_id)
+    if not topics:
+        return ("📚 <b>Kutubxona hali bo'sh.</b>\n\n"
+                "Bu yerga avtomatik saqlanadi:\n"
+                "• men tayyorlagan solishtirma jadvallar, Excel, Word, prezentatsiya va grafiklar;\n"
+                "• siz yuborgan fayllar (prayslar, spetsifikatsiyalar…).\n\n"
+                "Masalan yozing: <i>«3 ta serverni solishtirma jadval qilib ber»</i> yoki "
+                "<i>«shu ma'lumotni Mashinalar bo'limiga saqla»</i>."), None
+    total = sum(n for _, n in topics)
+    rows, row = [], []
+    for i, (t, n) in enumerate(topics):
+        row.append(_btn(f"{topic_icon(t)} {t} ({n})", f"lib:t:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return (f"📚 <b>Kutubxona</b> — {total} ta yozuv, {len(topics)} ta mavzu.\n"
+            "Mavzuni tanlang 👇\n\n<i>Savol ham berishingiz mumkin: «kutubxonadagi serverlardan qaysi biri arzon?»</i>"), \
+        InlineKeyboardMarkup(rows)
+
+
+async def library_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        await deny(update)
+        return
+    text, kb = await library_home(context.bot, update.effective_chat.id)
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+KIND_ICON = {"table": "📋", "photo": "🖼", "document": "📄", "note": "📝", "file": "📎"}
+
+
+async def on_library_button(q, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
+    bot, chat_id = context.bot, q.message.chat_id
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else "home"
+    topics = await LIBRARY.topics(bot, chat_id)
+
+    async def show(text, kb):
+        try:
+            await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except BadRequest:
+            await q.message.chat.send_message(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    if action == "home":
+        await q.answer()
+        await show(*await library_home(bot, chat_id))
+    elif action == "t":
+        idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+        if not 0 <= idx < len(topics):
+            await q.answer("Mavzu topilmadi")
+            await show(*await library_home(bot, chat_id))
+            return
+        topic = topics[idx][0]
+        items = [it for it in await LIBRARY.items(bot, chat_id) if it["topic"] == topic][-40:]
+        kb = [[_btn(f"{KIND_ICON.get(it['kind'], '📎')} {it['title'][:48]}", f"lib:i:{it['id']}")] for it in reversed(items)]
+        kb.append([_btn("⬅️ Mavzular", "lib:home")])
+        await q.answer()
+        await show(f"{topic_icon(topic)} <b>{html.escape(topic)}</b> — {len(items)} ta yozuv.\nOchish uchun bosing 👇",
+                   InlineKeyboardMarkup(kb))
+    elif action == "i":
+        it = await LIBRARY.get(bot, chat_id, int(parts[2])) if len(parts) > 2 and parts[2].isdigit() else None
+        if not it:
+            await q.answer("Bu yozuv topilmadi (o'chirilgan bo'lishi mumkin)")
+            return
+        await q.answer()
+        tidx = next((i for i, (t, _) in enumerate(topics) if t == it["topic"]), 0)
+        kb = InlineKeyboardMarkup([[_btn("🗑 O'chirish", f"lib:d:{it['id']}"), _btn("⬅️ Orqaga", f"lib:t:{tidx}")]])
+        caption = f"{KIND_ICON.get(it['kind'], '📎')} <b>{html.escape(it['title'])}</b>\n" \
+                  f"{topic_icon(it['topic'])} {html.escape(it['topic'])} • {it['created']}"
+        try:
+            if it.get("file_id") and it["kind"] in ("photo", "table") and not it.get("filename"):
+                await q.message.chat.send_photo(it["file_id"], caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+            elif it.get("file_id"):
+                await q.message.chat.send_document(it["file_id"], caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+            else:
+                body = it.get("text") or "(bo'sh)"
+                await q.message.chat.send_message(caption, parse_mode=ParseMode.HTML)
+                chunks = split_markdown(body)
+                for i, ch in enumerate(chunks):
+                    try:
+                        await q.message.chat.send_message(md_to_html(ch) or "…", parse_mode=ParseMode.HTML,
+                                                          reply_markup=kb if i == len(chunks) - 1 else None)
+                    except BadRequest:
+                        await q.message.chat.send_message(ch, reply_markup=kb if i == len(chunks) - 1 else None)
+        except TelegramError:
+            log.exception("Kutubxona faylini yuborib bo'lmadi")
+            await q.message.chat.send_message("⚠️ Bu faylni ochib bo'lmadi. Uni o'chirib, qayta saqlab ko'ring.", reply_markup=kb)
+    elif action == "d":
+        it = await LIBRARY.get(bot, chat_id, int(parts[2])) if len(parts) > 2 and parts[2].isdigit() else None
+        if not it:
+            await q.answer("Topilmadi")
+            return
+        await q.answer()
+        await q.message.chat.send_message(
+            f"🗑 <b>{html.escape(it['title'])}</b> kutubxonadan o'chirilsinmi?", parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[_btn("Ha, o'chir", f"lib:D:{it['id']}"), _btn("Yo'q", "lib:home")]]))
+    elif action == "D":
+        ok = await LIBRARY.delete(bot, chat_id, int(parts[2])) if len(parts) > 2 and parts[2].isdigit() else False
+        await q.answer("🗑 O'chirildi" if ok else "Topilmadi")
+        await show(*await library_home(bot, chat_id))
+    else:
+        await q.answer()
+
+
+def _pdf_text(data: bytes) -> str:
+    try:
+        import io as _io
+
+        from pypdf import PdfReader
+
+        reader = PdfReader(_io.BytesIO(data))
+        return "\n".join((p.extract_text() or "") for p in reader.pages[:60])
+    except Exception:
+        return ""
 
 
 # ------------------------------------------------------------------- xabarlar
@@ -957,7 +1122,20 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         block = {"type": "text", "text": f"<file name=\"{name}\">\n{body}\n</file>"}
 
-    await handle_turn(msg, context, [block, {"type": "text", "text": caption}], caption, True)
+    # Yuklangan faylni kutubxonaga saqlaymiz (matni bilan - keyin shundan javob berish uchun)
+    content = [block, {"type": "text", "text": caption}]
+    try:
+        lib_text = body if not (is_pdf or is_img) else (await asyncio.to_thread(_pdf_text, data) if is_pdf else "")
+        it = await LIBRARY.add(context.bot, msg.chat_id, title=name, topic="Yuklangan fayllar",
+                               kind="photo" if is_img else "file", file_id=doc.file_id, filename=name, text=lib_text)
+        content.insert(0, {"type": "text", "text": (
+            f"(This file was saved in the user's library as #{it['id']}, topic 'Yuklangan fayllar'. If its content "
+            "clearly belongs to a topic such as Serverlar or Mashinalar, move it there with library_update "
+            "and mention it in one short line.)")})
+    except Exception:
+        log.exception("Yuklangan faylni kutubxonaga saqlab bo'lmadi")
+
+    await handle_turn(msg, context, content, caption, True)
 
 
 async def on_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1095,6 +1273,7 @@ BOT_COMMANDS = [
     ("haiku", "⚡ Doim Haiku 5.5 (eng tez)"),
     ("stats", "💰 Sarflangan pul (taxminiy)"),
     ("id", "🆔 Telegram ID ingiz"),
+    ("kutubxona", "📚 Kutubxona (saqlangan jadval va fayllar)"),
     ("start", "👋 Bosh menyu"),
 ]
 
@@ -1167,8 +1346,9 @@ def main() -> None:
     app.add_handler(CommandHandler("new", new_chat))
     app.add_handler(CommandHandler(["auto", "sonnet", "haiku"], set_mode))
     app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler(["kutubxona", "biblioteka", "library"], library_cmd))
     app.add_handler(CommandHandler("id", my_id))
-    COMMAND_FUNCS.update({"start": start, "new": new_chat, "stats": stats, "id": my_id,
+    COMMAND_FUNCS.update({"start": start, "new": new_chat, "stats": stats, "id": my_id, "kutubxona": library_cmd,
                           "auto": None, "sonnet": None, "haiku": None})
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
