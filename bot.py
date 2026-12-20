@@ -285,14 +285,18 @@ def model_label(model: str) -> str:
     return model
 
 
+CACHE_READ_MULT = {"claude-sonnet-5-5": 0.05, "claude-opus-5-5": 0.05}  # boshqalari 0.1
+WEB_SEARCH_PRICE = 0.01  # $10 / 1000 qidiruv
+
+
 def cost_of(model: str, t: dict) -> float:
     pin, pout = PRICES.get(model, (2.0, 10.0))
     return (
         t.get("input", 0) * pin
         + t.get("cache_write", 0) * pin * 1.25
-        + t.get("cache_read", 0) * pin * 0.1
+        + t.get("cache_read", 0) * pin * CACHE_READ_MULT.get(model, 0.1)
         + t.get("output", 0) * pout
-    ) / 1_000_000
+    ) / 1_000_000 + t.get("web_search", 0) * WEB_SEARCH_PRICE
 
 
 def record_usage(model: str, usage) -> None:
@@ -301,6 +305,7 @@ def record_usage(model: str, usage) -> None:
         "output": usage.output_tokens or 0,
         "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0,
         "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
+        "web_search": getattr(getattr(usage, "server_tool_use", None), "web_search_requests", 0) or 0,
     }
     try:
         ADMIN.add_cost(CURRENT_USER.get(), cost_of(model, delta))
@@ -311,6 +316,7 @@ def record_usage(model: str, usage) -> None:
     t["output"] += usage.output_tokens or 0
     t["cache_read"] += getattr(usage, "cache_read_input_tokens", 0) or 0
     t["cache_write"] += getattr(usage, "cache_creation_input_tokens", 0) or 0
+    t["web_search"] += delta["web_search"]
     t["requests"] += 1
 
 
@@ -793,6 +799,7 @@ async def handle_turn(message: Message, context: ContextTypes.DEFAULT_TYPE, cont
         finally:
             stop_typing.set()
             await typing_task
+        await maybe_alert_low_balance(context.bot)
 
 
 # ------------------------------------------------------------ guruh filtri
@@ -898,16 +905,17 @@ def stats_text(user_id: int | None = None) -> str:
     if user_id and not is_admin(user_id):
         total, today, msgs = ADMIN.user_cost(user_id)
         return (f"💰 <b>Sizning sarfingiz (taxminiy)</b>\n\nJami: ~${total:.3f}\nBugun: ~${today:.3f}\n"
-                f"Xabarlar: {msgs} ta\n<i>Internet qidiruv narxi kirmaydi.</i>")
+                f"Xabarlar: {msgs} ta\n<i>Taxminiy hisob.</i>")
+    bal = ADMIN.balance_line() + "\n\n" if ADMIN.data is not None else ""
     if not usage_totals:
-        return "💰 Hali hech narsa sarflanmadi."
-    lines, total = ["💰 <b>Sarf (taxminiy)</b>\n"], 0.0
+        return bal + "💰 Hali hech narsa sarflanmadi."
+    lines, total = [bal + "💰 <b>Sarf (taxminiy)</b>\n"], 0.0
     for model, t in usage_totals.items():
         cost = cost_of(model, t)
         total += cost
         lines.append(f"{model_label(model)}: {t.get('requests', 0)} so'rov — ~${cost:.3f}")
     lines.append(f"\n<b>Jami:</b> ~${total:.3f}")
-    lines.append("<i>Server oxirgi marta yonganidan beri. Internet qidiruv narxi kirmaydi. "
+    lines.append("<i>Server oxirgi marta yonganidan beri. Internet qidiruv ham hisoblangan. "
                  "Har bir odam bo'yicha: /admin</i>")
     return "\n".join(lines)
 
@@ -1222,6 +1230,57 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         ADMIN.report(), parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup([[_btn("🔄 Yangilash", "adm:refresh")]]))
+
+
+BILLING_URL = "https://platform.claude.com/spending/billing"
+
+
+async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/balans 12.50 - Anthropic hisobidagi pulni kiritish (admin). /balans - qolganini ko'rish."""
+    uid = update.effective_user.id if update.effective_user else None
+    if not is_admin(uid):
+        await update.effective_message.reply_text("🔒 Bu bo'lim faqat admin uchun.")
+        return
+    await ADMIN.ensure(context.bot)
+    raw = " ".join(context.args or []) if getattr(context, "args", None) else ""
+    raw = raw.replace("$", "").replace(",", ".").strip()
+    if raw:
+        try:
+            amount = float(raw)
+            if not 0 <= amount < 100000:
+                raise ValueError
+        except ValueError:
+            await update.effective_message.reply_text("Summani raqam bilan yozing, masalan: <code>/balans 12.50</code>",
+                                                      parse_mode=ParseMode.HTML)
+            return
+        ADMIN.set_balance(amount)
+        await LIBRARY.persist(context.bot, ADMIN.chat)
+        await update.effective_message.reply_text(
+            f"✅ Balans saqlandi: <b>${amount:.2f}</b>\nEndi har bir javobdan keyin sarf ayirilib boradi. "
+            "Qolganini /balans yoki /admin da ko'rasiz. $3 va $1 dan kam qolsa, ogohlantiraman.",
+            parse_mode=ParseMode.HTML)
+        return
+    await update.effective_message.reply_text(
+        f"{ADMIN.balance_line()}\n\n"
+        f"<b>Balansni kiritish yoki yangilash:</b>\n1) <a href=\"{BILLING_URL}\">console → Billing</a> sahifasini oching "
+        "va «Credit balance» dagi summani ko'ring.\n2) Botga yozing: <code>/balans 12.50</code>\n\n"
+        "<i>Hisobni to'ldirganingizda ham yangi summani shunday kiriting. Bot qolgan pulni taxminan hisoblaydi — "
+        "vaqti-vaqti bilan Billing'dagi aniq summa bilan yangilab turing.</i>",
+        parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+
+
+async def maybe_alert_low_balance(bot) -> None:
+    try:
+        text = ADMIN.low_balance_alert()
+    except Exception:
+        return
+    if not text:
+        return
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, text, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
 
 
 async def on_admin_refresh(q, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1640,7 +1699,8 @@ async def post_init(app: Application) -> None:
         log.exception("Menyu o'rnatishda xato")
     for aid in ADMIN_IDS:  # adminlarga menyuda /admin ham ko'rinadi
         try:
-            await app.bot.set_my_commands(BOT_COMMANDS + [("admin", "👑 Admin panel: kim kirgan, kim qancha sarflagan")],
+            await app.bot.set_my_commands(BOT_COMMANDS + [("admin", "👑 Admin panel: kim kirgan, kim qancha sarflagan"),
+                                                          ("balans", "💳 API hisobida qancha pul qolgani")],
                                           scope=BotCommandScopeChat(aid))
         except Exception as e:
             log.info("Admin menyusi o'rnatilmadi (%s): %s", aid, e)
@@ -1697,9 +1757,10 @@ def main() -> None:
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler(["daftarlar", "daftar", "kutubxona", "biblioteka", "library", "notebook"], library_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler(["balans", "balance", "pul"], balance_cmd))
     app.add_handler(CommandHandler("id", my_id))
     COMMAND_FUNCS.update({"start": start, "new": new_chat, "stats": stats, "id": my_id, "kutubxona": library_cmd,
-                          "daftarlar": library_cmd, "daftar": library_cmd, "admin": admin_cmd,
+                          "daftarlar": library_cmd, "daftar": library_cmd, "admin": admin_cmd, "balans": balance_cmd,
                           "auto": None, "sonnet": None, "haiku": None})
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))

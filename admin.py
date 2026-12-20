@@ -34,9 +34,9 @@ class AdminStats:
         if self.data is None and self.chat:
             st = await LIBRARY.ensure(bot, self.chat)
             self.data = st.setdefault("admin", {"users": {}, "since": time.strftime("%Y-%m-%d")})
-            for uid, cost in self._buf.items():
-                self._user(uid)["cost"] += cost
-            self._buf.clear()
+            buf, self._buf = self._buf, {}
+            for uid, cost in buf.items():
+                self.add_cost(uid, cost)
         return self.data or {"users": {}}
 
     def _user(self, uid: int) -> dict:
@@ -78,15 +78,54 @@ class AdminStats:
         return new
 
     def add_cost(self, uid: int | None, cost: float) -> None:
-        if not uid or cost <= 0:
+        if cost <= 0:
             return
+        uid = uid or 0
         if self.data is None:
             self._buf[uid] = self._buf.get(uid, 0.0) + cost
             return
-        u = self._user(uid)
-        u["cost"] += cost
-        u["day_cost"] += cost
+        self.data["spent"] = self.data.get("spent", 0.0) + cost   # hamma sarf (balans hisobi uchun)
+        if uid:
+            u = self._user(uid)
+            u["cost"] += cost
+            u["day_cost"] += cost
         self._save_soon()
+
+    # ------------------------------------------------------------------ balans
+    def set_balance(self, amount: float) -> None:
+        self.data["balance"] = {"amount": round(amount, 2), "spent_at": self.data.get("spent", 0.0),
+                                "set": time.strftime("%Y-%m-%d %H:%M"), "warned": []}
+        self._save_soon()
+
+    def remaining(self) -> float | None:
+        b = (self.data or {}).get("balance")
+        if not b:
+            return None
+        return b["amount"] - (self.data.get("spent", 0.0) - b["spent_at"])
+
+    def balance_line(self) -> str:
+        rem = self.remaining()
+        if rem is None:
+            return "💳 Balans: kiritilmagan — <code>/balans 12.50</code> deb yozing"
+        b = self.data["balance"]
+        icon = "🔴" if rem < 1 else "🟡" if rem < 3 else "🟢"
+        return (f"{icon} Qolgan balans: <b>~${max(rem, 0):.2f}</b> "
+                f"(<i>{b['set']} da ${b['amount']:.2f} kiritilgan, shundan ~${b['amount'] - rem:.2f} sarflandi</i>)")
+
+    def low_balance_alert(self) -> str | None:
+        """Balans $3 va $1 dan tushganda bir marta ogohlantirish matnini qaytaradi."""
+        rem = self.remaining()
+        if rem is None:
+            return None
+        b = self.data["balance"]
+        for level in (3, 1):
+            if rem < level and level not in b["warned"]:
+                b["warned"].append(level)
+                self._save_soon()
+                return (f"⚠️ <b>API balansi kam qoldi: ~${max(rem, 0):.2f}</b>\n"
+                        "console.anthropic.com → Billing bo'limida to'ldiring, keyin botga "
+                        "<code>/balans YANGI_SUMMA</code> deb yozing.")
+        return None
 
     def user_cost(self, uid: int) -> tuple[float, float, int]:
         if self.data is None or str(uid) not in self.data["users"]:
@@ -98,7 +137,7 @@ class AdminStats:
         import html
 
         if not self.data or not self.data.get("users"):
-            return "👑 <b>Admin panel</b>\n\nHali hech kim yozmagan."
+            return "👑 <b>Admin panel</b>\n" + (self.balance_line() + "\n\n" if self.data else "\n") + "Hali hech kim yozmagan."
         users = [(int(k), self._user(int(k))) for k in self.data["users"]]
         users.sort(key=lambda x: x[1]["last"], reverse=True)
         today = time.strftime("%Y-%m-%d")
@@ -108,6 +147,7 @@ class AdminStats:
         lines = [
             "👑 <b>Admin panel</b>",
             f"👥 Foydalanuvchilar: <b>{len(users)}</b> (bugun faol: {active_today})",
+            self.balance_line(),
             f"💰 Jami sarf: <b>~${total:.2f}</b> (bugun: ~${total_today:.2f})",
             f"<i>Hisob {self.data.get('since', '?')} dan beri</i>",
             "",
@@ -124,7 +164,7 @@ class AdminStats:
             )
         if len(users) > 20:
             lines.append(f"\n…va yana {len(users) - 20} kishi")
-        lines.append("\n<i>Narx taxminiy (internet qidiruv kirmaydi). Aniq hisob: console.anthropic.com</i>")
+        lines.append("\n<i>Narx taxminiy (internet qidiruv ham hisoblanadi). Aniq qoldiq: console.anthropic.com → Billing</i>")
         return "\n".join(lines)
 
 
