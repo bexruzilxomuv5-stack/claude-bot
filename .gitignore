@@ -7,3 +7,4 @@ logo/_preview_*
 deploy/claudebot_key
 deploy/claudebot_key.pub
 .claude/
+.env.bak

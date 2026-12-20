@@ -24,6 +24,7 @@ from pathlib import Path
 import anthropic
 from dotenv import load_dotenv
 from telegram import (
+    BotCommandScopeChat,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -54,12 +55,15 @@ from media import (
 from tools import OFFICE_EXTRACTORS, TOOLS as CUSTOM_TOOLS, run_tool
 
 from library import LIBRARY, LIBRARY_STATUS, LIBRARY_TOOLS, run_library_tool, topic_icon
+from admin import ADMIN, ADMIN_IDS, is_admin
 
 MEDIA_TOOL_NAMES = {t["name"] for t in MEDIA_TOOLS}
 LIBRARY_TOOL_NAMES = {t["name"] for t in LIBRARY_TOOLS}
 import contextvars
 # Joriy so'rovning (bot, chat_id) si - asboblar kutubxonaga murojaat qilishi uchun
 TURN_CTX: contextvars.ContextVar = contextvars.ContextVar("turn_ctx", default=None)
+# Joriy so'rovni yuborgan foydalanuvchi ID si - xarajatni kimga yozishni bilish uchun
+CURRENT_USER: contextvars.ContextVar = contextvars.ContextVar("current_user", default=None)
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -186,10 +190,12 @@ Capabilities:
   When the user asks for one of these, call the tool - don't just describe what you would make, and don't paste the whole content into the chat as well. After the tool succeeds, reply with one or two short sentences (what you made, and offer a tweak).
 - You cannot create or edit videos, edit the user's own photos, or set reminders; say so plainly if asked and suggest an alternative.
 
-Library (kutubxona / biblioteka):
-- Each user has a personal library organised by topics (e.g. Serverlar, Mashinalar, Telefonlar, Narxlar). Comparison tables, Excel, Word, presentations, charts and files you create are saved there automatically: always set library_topic on those tools to a short topic in the user's language, reusing an existing topic name when it fits. Files the user uploads are saved too.
-- When the user asks about the library or their saved data, or a question could be answered from it (their own price lists, specs, earlier comparisons), use library_list and library_read and answer from that content, saying it comes from their library. Use library_save_note when they ask to save something, library_update to rename/move, and library_delete only on a clear request.
-- The user can browse the library with the /kutubxona command (topic buttons); mention it when helpful."""
+Notebooks (daftarlar; the user may also say kutubxona / biblioteka):
+- The user can keep notebooks, one per topic (e.g. Serverlar, Mashinalar, Telefonlar, Narxlar), like NotebookLM. Inside a notebook the conversation is saved, and its sources (comparison tables, Excel, Word, presentations, charts, notes and files) stay in it.
+- When a context note says the user is inside a notebook, stay on that topic, treat its sources as the user's own material, read them with library_read when relevant, and answer from them, saying so. Everything you create is saved into that notebook automatically.
+- Outside a notebook, files you create are still saved: always set library_topic on those tools to a short topic in the user's language, reusing an existing notebook name when it fits. Files the user uploads are saved too.
+- Use library_list / library_read when the user asks about saved data, library_save_note when they ask to save something, library_update to rename/move, and library_delete only on a clear request.
+- The user opens, creates and switches notebooks with the /daftarlar command (buttons). If they ask to open or create a notebook, tell them to use /daftarlar or to type "/daftar <name>", e.g. "/daftar Serverlar"."""
 
 ROUTER_PROMPT = """You route chat messages to one of two AI models.
 "simple": greetings, small talk, thanks, short factual questions with stable answers, quick translations of a sentence, simple rewrites, casual chatting.
@@ -279,7 +285,27 @@ def model_label(model: str) -> str:
     return model
 
 
+def cost_of(model: str, t: dict) -> float:
+    pin, pout = PRICES.get(model, (2.0, 10.0))
+    return (
+        t.get("input", 0) * pin
+        + t.get("cache_write", 0) * pin * 1.25
+        + t.get("cache_read", 0) * pin * 0.1
+        + t.get("output", 0) * pout
+    ) / 1_000_000
+
+
 def record_usage(model: str, usage) -> None:
+    delta = {
+        "input": usage.input_tokens or 0,
+        "output": usage.output_tokens or 0,
+        "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0,
+        "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
+    }
+    try:
+        ADMIN.add_cost(CURRENT_USER.get(), cost_of(model, delta))
+    except Exception:
+        log.exception("Foydalanuvchi xarajatini yozib bo'lmadi")
     t = usage_totals[model]
     t["input"] += usage.input_tokens or 0
     t["output"] += usage.output_tokens or 0
@@ -349,7 +375,7 @@ def main_keyboard(mode: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [b("🤖 Avto", "auto"), b("🧠 Sonnet", "sonnet"), b("⚡ Haiku", "haiku")],
-            [InlineKeyboardButton("📚 Kutubxona", callback_data="lib:home")],
+            [InlineKeyboardButton("📓 Daftarlar", callback_data="nb:home")],
             [InlineKeyboardButton("🧹 Yangi suhbat", callback_data="new"),
              InlineKeyboardButton("💰 Sarf", callback_data="stats")],
         ]
@@ -559,7 +585,7 @@ def extract_text_and_sources(content: list) -> tuple[str, list[tuple[str, str]]]
     return "".join(parts).strip(), sources
 
 
-def compose_answer(result: list, stop_reason: str, served: str) -> str:
+def compose_answer(result: list, stop_reason: str, served: str, notebook: str | None = None) -> str:
     text, sources = extract_text_and_sources(result)
     if not text:
         text = "(bo'sh javob)"
@@ -569,9 +595,38 @@ def compose_answer(result: list, stop_reason: str, served: str) -> str:
         text += "\n\n**Manbalar:**\n" + "\n".join(
             f"- [{t[:60].replace('[', '(').replace(']', ')')}]({u})" for t, u in sources[:5]
         )
+    footer = []
+    if notebook:
+        footer.append(f"📓 {notebook}")
     if SHOW_MODEL:
-        text += f"\n\n_{model_label(served)}_"
+        footer.append(model_label(served))
+    if footer:
+        text += "\n\n_" + " · ".join(footer) + "_"
     return text
+
+
+nb_session: dict[int, str | None] = {}  # chat -> histories[chat] qaysi daftarning suhbati (None = umumiy)
+
+
+def notebook_to_history(saved: list[dict]) -> list:
+    msgs = [{"role": "user" if m["r"] == "u" else "assistant", "content": [{"type": "text", "text": m["t"] or "…"}]}
+            for m in saved]
+    while msgs and msgs[0]["role"] != "user":
+        msgs.pop(0)
+    return msgs
+
+
+async def sync_notebook_session(bot, chat_id: int) -> str | None:
+    """histories[chat_id] ni ochiq daftarga moslaydi. Ochiq daftar nomini qaytaradi."""
+    active = await LIBRARY.active(bot, chat_id)
+    if chat_id not in nb_session:
+        if active:
+            histories[chat_id] = notebook_to_history(await LIBRARY.history(bot, chat_id, active))
+        nb_session[chat_id] = active
+    elif nb_session[chat_id] != active:
+        histories[chat_id] = notebook_to_history(await LIBRARY.history(bot, chat_id, active)) if active else []
+        nb_session[chat_id] = active
+    return active
 
 
 async def run_turn(chat_id: int, content: list, user_text: str, has_attachment: bool,
@@ -580,13 +635,19 @@ async def run_turn(chat_id: int, content: list, user_text: str, has_attachment: 
     Foydalanuvchiga ko'rsatiladigan Markdown matnni qaytaradi."""
     today = dt.date.today().isoformat()
     notes = []
-    if not histories.get(chat_id):
+    ctx = TURN_CTX.get()
+    active = None
+    if ctx:
+        try:
+            active = await sync_notebook_session(ctx[0], chat_id)
+        except Exception:
+            log.exception("Daftar suhbatini yuklab bo'lmadi")
+    if not histories.get(chat_id) and not active:
         notes.append("this is the start of a new conversation; if the user just greets you, "
                      "greet back and introduce yourself in one or two sentences")
     if last_date.get(chat_id) != today:
         last_date[chat_id] = today
         notes.append(f"today's date is {today}")
-    ctx = TURN_CTX.get()
     if ctx:
         try:
             lib_note = await LIBRARY.summary_note(ctx[0], chat_id)
@@ -638,7 +699,13 @@ async def run_turn(chat_id: int, content: list, user_text: str, has_attachment: 
     history.extend(new_msgs)
     histories[chat_id] = trim_history(strip_old_media(history))
     save_state()
-    return compose_answer(result, stop_reason, served)
+    if active and ctx:
+        try:
+            plain, _ = extract_text_and_sources(result)
+            await LIBRARY.append_history(ctx[0], chat_id, active, user_text, plain or "(fayl yuborildi)")
+        except Exception:
+            log.exception("Daftar suhbatini saqlab bo'lmadi")
+    return compose_answer(result, stop_reason, served, active)
 
 
 async def send_outbox(message: Message, outbox: list) -> None:
@@ -656,7 +723,8 @@ async def send_outbox(message: Message, outbox: list) -> None:
             lib = item.get("library")
             if lib:
                 try:
-                    it = await LIBRARY.add(message.get_bot(), message.chat_id, title=lib["title"], topic=lib["topic"],
+                    topic = await LIBRARY.active(message.get_bot(), message.chat_id) or lib["topic"]
+                    it = await LIBRARY.add(message.get_bot(), message.chat_id, title=lib["title"], topic=topic,
                                            kind=lib["kind"] if item["kind"] != "photo" else "photo" if lib["kind"] != "table" else "table",
                                            file_id=file_id, filename=item.get("filename"), text=lib.get("text"))
                     log.info("Kutubxonaga saqlandi: #%s %s / %s", it["id"], it["topic"], it["title"])
@@ -687,6 +755,9 @@ async def handle_turn(message: Message, context: ContextTypes.DEFAULT_TYPE, cont
         content = [{"type": "text", "text": f"(The user is replying to {who}: «{quoted}»)"}] + content
 
     TURN_CTX.set((context.bot, chat_id))
+    user = message.from_user
+    CURRENT_USER.set(user.id if user else None)
+    await track_user(context.bot, user)
     async with locks[chat_id]:
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(keep_typing(context.bot, chat_id, stop_typing))
@@ -761,6 +832,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         await deny(update)
         return
+    await track_user(context.bot, update.effective_user, count_message=False)
     name = html.escape(update.effective_user.first_name or "do'stim")
     mode = chat_modes.get(update.effective_chat.id, "auto")
     await update.message.reply_text(
@@ -775,7 +847,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📊 Prezentatsiya, 📝 Word, 📗 Excel fayl tayyorlayman\n"
         "📈 Grafik, 🔳 QR-kod yasayman\n"
         "🖼 Rasm, 📄 PDF/Word/Excel, 🎬 video tahlil qilaman\n"
-        "💱 Kurs, 🌤 ob-havo, 🔎 internetdan yangiliklar\n\n"
+        "💱 Kurs, 🌤 ob-havo, 🔎 internetdan yangiliklar\n"
+        "📓 Daftarlar — har mavzu uchun alohida, saqlanadigan suhbat va fayllar\n\n"
         "<b>Masalan:</b>\n"
         "• <i>Sun'iy intellekt haqida 8 slaydli prezentatsiya qilib ber</i>\n"
         "• <i>Tog'lar orasida quyosh botishini chizib ber</i>\n"
@@ -791,15 +864,22 @@ async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         await deny(update)
         return
-    reset_chat(update.effective_chat.id)
+    chat_id = update.effective_chat.id
+    left = await LIBRARY.active(context.bot, chat_id)
+    if left:
+        await LIBRARY.set_active(context.bot, chat_id, None)
+    reset_chat(chat_id)
+    extra = (f"\n📓 «{html.escape(left)}» daftaridan chiqdingiz — u saqlanib qoldi, /daftarlar dan qayta ochasiz."
+             if left else "")
     await update.effective_message.reply_text(
-        "🧹 <b>Yangi suhbat boshlandi.</b>\nOldingi gaplar unutildi — yangi mavzuda yozavering.",
+        "🧹 <b>Yangi suhbat boshlandi.</b>\nOldingi gaplar unutildi — yangi mavzuda yozavering." + extra,
         parse_mode=ParseMode.HTML,
     )
 
 
 def reset_chat(chat_id: int) -> None:
     histories.pop(chat_id, None)
+    nb_session[chat_id] = None
     last_date.pop(chat_id, None)
     save_state()
 
@@ -814,22 +894,21 @@ async def set_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(f"Rejim o'zgardi: {mode_text(mode)}")
 
 
-def stats_text() -> str:
+def stats_text(user_id: int | None = None) -> str:
+    if user_id and not is_admin(user_id):
+        total, today, msgs = ADMIN.user_cost(user_id)
+        return (f"💰 <b>Sizning sarfingiz (taxminiy)</b>\n\nJami: ~${total:.3f}\nBugun: ~${today:.3f}\n"
+                f"Xabarlar: {msgs} ta\n<i>Internet qidiruv narxi kirmaydi.</i>")
     if not usage_totals:
         return "💰 Hali hech narsa sarflanmadi."
     lines, total = ["💰 <b>Sarf (taxminiy)</b>\n"], 0.0
     for model, t in usage_totals.items():
-        pin, pout = PRICES.get(model, (2.0, 10.0))
-        cost = (
-            t.get("input", 0) * pin
-            + t.get("cache_write", 0) * pin * 1.25
-            + t.get("cache_read", 0) * pin * 0.1
-            + t.get("output", 0) * pout
-        ) / 1_000_000
+        cost = cost_of(model, t)
         total += cost
         lines.append(f"{model_label(model)}: {t.get('requests', 0)} so'rov — ~${cost:.3f}")
     lines.append(f"\n<b>Jami:</b> ~${total:.3f}")
-    lines.append("<i>Internet qidiruv narxi kirmaydi. Aniq hisob: console.anthropic.com</i>")
+    lines.append("<i>Server oxirgi marta yonganidan beri. Internet qidiruv narxi kirmaydi. "
+                 "Har bir odam bo'yicha: /admin</i>")
     return "\n".join(lines)
 
 
@@ -837,7 +916,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         await deny(update)
         return
-    await update.message.reply_text(stats_text(), parse_mode=ParseMode.HTML)
+    await update.message.reply_text(stats_text(update.effective_user.id), parse_mode=ParseMode.HTML)
 
 
 async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -868,9 +947,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer("🧹 Yangi suhbat boshlandi")
     elif data == "stats":
         await q.answer()
-        await q.message.chat.send_message(stats_text(), parse_mode=ParseMode.HTML)
+        await q.message.chat.send_message(stats_text(q.from_user.id), parse_mode=ParseMode.HTML)
+    elif data == "lib:home" or data.startswith("nb:"):
+        await on_notebook_button(q, context, data)
     elif data.startswith("lib:"):
         await on_library_button(q, context, data)
+    elif data == "adm:refresh":
+        await on_admin_refresh(q, context)
     else:
         await q.answer()
 
@@ -904,14 +987,263 @@ async def library_home(bot, chat_id: int) -> tuple[str, InlineKeyboardMarkup | N
 
 
 async def library_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/daftarlar (/kutubxona, /biblioteka): daftarlar ro'yxati. "/daftar Serverlar" - shu daftarni ochadi."""
     if not allowed(update):
         await deny(update)
         return
-    text, kb = await library_home(context.bot, update.effective_chat.id)
+    bot, chat_id = context.bot, update.effective_chat.id
+    name = " ".join(context.args or []).strip() if getattr(context, "args", None) else ""
+    if name:
+        name = await LIBRARY.create_notebook(bot, chat_id, name)
+        text, kb = await notebook_view(bot, chat_id, name, opened=True)
+    else:
+        text, kb = await notebooks_home(bot, chat_id)
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 KIND_ICON = {"table": "📋", "photo": "🖼", "document": "📄", "note": "📝", "file": "📎"}
+
+
+# ----------------------------------------------------------------- daftarlar
+pending_input: dict[int, tuple[str, str | None, float]] = {}  # chat -> (amal, daftar, vaqt)
+
+
+async def track_user(bot, user, count_message: bool = True) -> None:
+    """Admin statistikasi: kim yozgani. Yangi odam bo'lsa adminlarga xabar beradi."""
+    if not user or user.is_bot:
+        return
+    try:
+        new = await ADMIN.touch(bot, user, count_message)
+    except Exception:
+        log.exception("Foydalanuvchini yozib bo'lmadi")
+        return
+    if new and not is_admin(user.id):
+        uname = f" (@{html.escape(user.username)})" if user.username else ""
+        for aid in ADMIN_IDS:
+            try:
+                await bot.send_message(aid, f"🆕 <b>Yangi foydalanuvchi:</b> {html.escape(user.full_name or 'Nomsiz')}"
+                                            f"{uname}\n🆔 <code>{user.id}</code>\nHammasi: /admin",
+                                       parse_mode=ParseMode.HTML, disable_notification=True)
+            except Exception:
+                pass
+
+
+def _ago(ts: str) -> str:
+    return ts[5:] if ts else ""
+
+
+async def notebooks_home(bot, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    nbs = await LIBRARY.notebooks(bot, chat_id)
+    active = await LIBRARY.active(bot, chat_id)
+    rows, row = [], []
+    for nb in nbs[:40]:
+        mark = "✅ " if nb["name"] == active else ""
+        label = f"{mark}{topic_icon(nb['name']) if topic_icon(nb['name']) != '📁' else '📓'} {nb['name'][:22]}"
+        if nb["sources"]:
+            label += f" · {nb['sources']}📎"
+        row.append(_btn(label, f"nb:o:{nb['id']}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([_btn("➕ Yangi daftar", "nb:new")])
+    if active:
+        rows.append([_btn("🚪 Daftardan chiqish (umumiy suhbat)", "nb:x")])
+    head = "📓 <b>Daftarlar</b>\n"
+    if not nbs:
+        text = (head + "\nHali daftar yo'q. Har bir mavzu uchun alohida daftar oching — masalan "
+                "<b>Serverlar</b>, <b>Mashinalar</b>, <b>IT</b>, <b>Savol-javob</b>.\n\n"
+                "Daftar ichida shu mavzuda gaplashasiz: suhbat ham, jadval va fayllar ham o'sha daftarda "
+                "saqlanib qoladi. Keyin qaytib ochsangiz, gapni to'xtagan joyidan davom ettirasiz.\n\n"
+                "👇 <b>«➕ Yangi daftar»</b> ni bosing yoki yozing: <code>/daftar Serverlar</code>")
+    else:
+        now = f"📓 Hozir ochiq: <b>{html.escape(active)}</b>" if active else "💬 Hozir: umumiy suhbat (daftarsiz)"
+        text = (head + f"{len(nbs)} ta daftar. {now}\n\n"
+                "Daftarni bosing — o'sha mavzuda gaplashamiz, hammasi o'sha yerda saqlanadi 👇")
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def notebook_view(bot, chat_id: int, name: str, opened: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    nbs = {nb["name"]: nb for nb in await LIBRARY.notebooks(bot, chat_id)}
+    nb = nbs.get(name) or {"id": await LIBRARY.nb_id(bot, chat_id, name), "sources": 0, "messages": 0, "updated": ""}
+    nid = nb["id"]
+    hist = await LIBRARY.history(bot, chat_id, name)
+    lines = [f"📓 <b>{html.escape(name)}</b>" + (" — daftar ochildi ✅" if opened else "")]
+    if opened:
+        lines.append("Endi yozganlaringiz shu daftarda saqlanadi. Shu mavzuda savol bering, jadval yoki fayl so'rang, "
+                     "fayl yuboring — hammasi shu yerga tushadi.")
+    lines.append(f"\n📎 Manbalar: <b>{nb['sources']}</b> ta   💬 Saqlangan gaplar: <b>{len(hist) // 2}</b> ta")
+    last_a = next((m["t"] for m in reversed(hist) if m["r"] == "a"), "")
+    last_u = next((m["t"] for m in reversed(hist) if m["r"] == "u"), "")
+    if last_u:
+        lines.append(f"\n<i>Oxirgi savol:</i> {html.escape(last_u[:150])}")
+    if last_a:
+        snippet = last_a[:300].replace("**", "").replace("`", "")
+        lines.append(f"<i>Oxirgi javob:</i> {html.escape(snippet)}{'…' if len(last_a) > 300 else ''}")
+    if not hist and opened:
+        lines.append("\n✍️ Birinchi savolingizni yozing.")
+    kb = InlineKeyboardMarkup([
+        [_btn(f"📎 Manbalar ({nb['sources']})", f"nb:s:{nid}"), _btn("✏️ Nomini o'zgartirish", f"nb:r:{nid}")],
+        [_btn("🧹 Suhbatni tozalash", f"nb:c:{nid}"), _btn("🗑 Daftarni o'chirish", f"nb:d:{nid}")],
+        [_btn("⬅️ Daftarlar", "nb:home"), _btn("🚪 Chiqish", "nb:x")],
+    ])
+    return "\n".join(lines), kb
+
+
+async def open_notebook(bot, chat_id: int, name: str) -> None:
+    await LIBRARY.set_active(bot, chat_id, name)
+    nb_session.pop(chat_id, None)  # keyingi xabarda daftar suhbati yuklanadi
+
+
+async def handle_pending_input(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    """«Yangi daftar» / «Nomini o'zgartirish» tugmasidan keyin yozilgan nomni ushlaydi."""
+    chat_id = update.effective_chat.id
+    p = pending_input.get(chat_id)
+    if not p:
+        return False
+    action, old, ts = p
+    if time.time() - ts > 600:
+        pending_input.pop(chat_id, None)
+        return False
+    pending_input.pop(chat_id, None)
+    name = text.strip()
+    if len(name) > 60 or "\n" in name:
+        await update.message.reply_text("Nom juda uzun ekan — qisqa nom yozing (masalan: Serverlar). "
+                                        "Qaytadan «➕ Yangi daftar» ni bosing.")
+        return True
+    bot = context.bot
+    if action == "new":
+        name = await LIBRARY.create_notebook(bot, chat_id, name)
+        await open_notebook(bot, chat_id, name)
+    elif action == "rename" and old:
+        new = await LIBRARY.rename_notebook(bot, chat_id, old, name)
+        if not new:
+            await update.message.reply_text("Bunday nomli daftar bor yoki nom bo'sh. Boshqa nom tanlang.")
+            return True
+        if nb_session.get(chat_id) == old:
+            nb_session[chat_id] = new
+        name = new
+    text_, kb = await notebook_view(bot, chat_id, name, opened=(action == "new"))
+    await update.message.reply_text(text_, parse_mode=ParseMode.HTML, reply_markup=kb)
+    return True
+
+
+async def on_notebook_button(q, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
+    bot, chat_id = context.bot, q.message.chat_id
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else "home"
+    nid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
+    name = await LIBRARY.name_by_id(bot, chat_id, nid) if nid is not None else None
+
+    async def show(text, kb):
+        try:
+            await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                await q.message.chat.send_message(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    if action in ("home", "lib") or (data == "lib:home"):
+        await q.answer()
+        await show(*await notebooks_home(bot, chat_id))
+        return
+    if action == "new":
+        pending_input[chat_id] = ("new", None, time.time())
+        await q.answer()
+        await q.message.chat.send_message("✍️ Yangi daftar nomini yozing.\nMasalan: <i>Serverlar</i>, <i>Mashinalar</i>, "
+                                          "<i>IT</i>, <i>Prezentatsiyalar</i>", parse_mode=ParseMode.HTML)
+        return
+    if action == "x":
+        await LIBRARY.set_active(bot, chat_id, None)
+        histories[chat_id] = []
+        nb_session[chat_id] = None
+        save_state()
+        await q.answer("💬 Umumiy suhbatga qaytdingiz")
+        await show(*await notebooks_home(bot, chat_id))
+        return
+    if not name:
+        await q.answer("Daftar topilmadi (o'chirilgan bo'lishi mumkin)")
+        await show(*await notebooks_home(bot, chat_id))
+        return
+    if action == "o":
+        await open_notebook(bot, chat_id, name)
+        await q.answer(f"📓 {name} ochildi")
+        await show(*await notebook_view(bot, chat_id, name, opened=True))
+    elif action == "s":
+        items = [it for it in await LIBRARY.items(bot, chat_id) if it["topic"] == name][-40:]
+        kb = [[_btn(f"{KIND_ICON.get(it['kind'], '📎')} {it['title'][:48]}", f"lib:i:{it['id']}")] for it in reversed(items)]
+        kb.append([_btn("⬅️ Daftarga", f"nb:o:{nid}")])
+        await q.answer()
+        if items:
+            text = f"📎 <b>{html.escape(name)}</b> — {len(items)} ta manba.\nOchish uchun bosing 👇"
+        else:
+            text = (f"📎 <b>{html.escape(name)}</b> daftarida hali manba yo'q.\n\nDaftar ochiq turganda fayl yuboring "
+                    "yoki jadval / Excel / Word so'rang — avtomatik shu yerga saqlanadi.")
+        await show(text, InlineKeyboardMarkup(kb))
+    elif action == "r":
+        pending_input[chat_id] = ("rename", name, time.time())
+        await q.answer()
+        await q.message.chat.send_message(f"✏️ «{html.escape(name)}» daftarining yangi nomini yozing:",
+                                          parse_mode=ParseMode.HTML)
+    elif action == "c":
+        await q.answer()
+        await show(f"🧹 «{html.escape(name)}» daftaridagi suhbat tozalansinmi?\n<i>Manbalar (fayl, jadvallar) qoladi.</i>",
+                   InlineKeyboardMarkup([[_btn("Ha, tozala", f"nb:C:{nid}"), _btn("Yo'q", f"nb:o:{nid}")]]))
+    elif action == "C":
+        await LIBRARY.clear_history(bot, chat_id, name)
+        if nb_session.get(chat_id) == name:
+            histories[chat_id] = []
+        await q.answer("🧹 Suhbat tozalandi")
+        await show(*await notebook_view(bot, chat_id, name))
+    elif action == "d":
+        n = len([it for it in await LIBRARY.items(bot, chat_id) if it["topic"] == name])
+        await q.answer()
+        await show(f"🗑 «{html.escape(name)}» daftari o'chirilsinmi?\nUndagi suhbat va {n} ta manba ham o'chadi. "
+                   "Buni qaytarib bo'lmaydi.",
+                   InlineKeyboardMarkup([[_btn("Ha, o'chir", f"nb:D:{nid}"), _btn("Yo'q", f"nb:o:{nid}")]]))
+    elif action == "D":
+        await LIBRARY.delete_notebook(bot, chat_id, name)
+        if nb_session.get(chat_id) == name:
+            histories[chat_id] = []
+            nb_session[chat_id] = None
+        await q.answer("🗑 Daftar o'chirildi")
+        await show(*await notebooks_home(bot, chat_id))
+    else:
+        await q.answer()
+
+
+# --------------------------------------------------------------------- admin
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id if update.effective_user else None
+    if not is_admin(uid):
+        await update.effective_message.reply_text("🔒 Bu bo'lim faqat admin uchun.")
+        return
+    await ADMIN.ensure(context.bot)
+    await update.effective_message.reply_text(
+        ADMIN.report(), parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[_btn("🔄 Yangilash", "adm:refresh")]]))
+
+
+async def on_admin_refresh(q, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(q.from_user.id):
+        await q.answer("🔒 Faqat admin uchun", show_alert=True)
+        return
+    await q.answer("Yangilandi")
+    try:
+        await q.edit_message_text(ADMIN.report(), parse_mode=ParseMode.HTML,
+                                  reply_markup=InlineKeyboardMarkup([[_btn("🔄 Yangilash", "adm:refresh")]]))
+    except BadRequest:
+        pass
+
+
+async def post_shutdown(app: Application) -> None:
+    """Server to'xtayotganda (yangi deploy) - kechiktirilgan statistikani darhol saqlaymiz."""
+    try:
+        await LIBRARY.flush(app.bot)
+    except Exception:
+        log.exception("Yakuniy saqlash xatosi")
+
+
 
 
 async def on_library_button(q, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
@@ -948,8 +1280,8 @@ async def on_library_button(q, context: ContextTypes.DEFAULT_TYPE, data: str) ->
             await q.answer("Bu yozuv topilmadi (o'chirilgan bo'lishi mumkin)")
             return
         await q.answer()
-        tidx = next((i for i, (t, _) in enumerate(topics) if t == it["topic"]), 0)
-        kb = InlineKeyboardMarkup([[_btn("🗑 O'chirish", f"lib:d:{it['id']}"), _btn("⬅️ Orqaga", f"lib:t:{tidx}")]])
+        nbid = await LIBRARY.nb_id(bot, chat_id, it["topic"])
+        kb = InlineKeyboardMarkup([[_btn("🗑 O'chirish", f"lib:d:{it['id']}"), _btn("⬅️ Orqaga", f"nb:s:{nbid}")]])
         caption = f"{KIND_ICON.get(it['kind'], '📎')} <b>{html.escape(it['title'])}</b>\n" \
                   f"{topic_icon(it['topic'])} {html.escape(it['topic'])} • {it['created']}"
         try:
@@ -978,11 +1310,11 @@ async def on_library_button(q, context: ContextTypes.DEFAULT_TYPE, data: str) ->
         await q.answer()
         await q.message.chat.send_message(
             f"🗑 <b>{html.escape(it['title'])}</b> kutubxonadan o'chirilsinmi?", parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[_btn("Ha, o'chir", f"lib:D:{it['id']}"), _btn("Yo'q", "lib:home")]]))
+            reply_markup=InlineKeyboardMarkup([[_btn("Ha, o'chir", f"lib:D:{it['id']}"), _btn("Yo'q", "nb:home")]]))
     elif action == "D":
         ok = await LIBRARY.delete(bot, chat_id, int(parts[2])) if len(parts) > 2 and parts[2].isdigit() else False
         await q.answer("🗑 O'chirildi" if ok else "Topilmadi")
-        await show(*await library_home(bot, chat_id))
+        await show(*await notebooks_home(bot, chat_id))
     else:
         await q.answer()
 
@@ -1007,6 +1339,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     log_user(update, "xabar")
     if not allowed(update):
         await deny(update)
+        return
+    if await handle_pending_input(update, context, text):
         return
     await handle_turn(update.message, context, [{"type": "text", "text": text}], text, False)
 
@@ -1126,12 +1460,16 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     content = [block, {"type": "text", "text": caption}]
     try:
         lib_text = body if not (is_pdf or is_img) else (await asyncio.to_thread(_pdf_text, data) if is_pdf else "")
-        it = await LIBRARY.add(context.bot, msg.chat_id, title=name, topic="Yuklangan fayllar",
+        active = await LIBRARY.active(context.bot, msg.chat_id)
+        it = await LIBRARY.add(context.bot, msg.chat_id, title=name, topic=active or "Yuklangan fayllar",
                                kind="photo" if is_img else "file", file_id=doc.file_id, filename=name, text=lib_text)
-        content.insert(0, {"type": "text", "text": (
-            f"(This file was saved in the user's library as #{it['id']}, topic 'Yuklangan fayllar'. If its content "
-            "clearly belongs to a topic such as Serverlar or Mashinalar, move it there with library_update "
-            "and mention it in one short line.)")})
+        if active:
+            note = f"(This file was added as source #{it['id']} to the open notebook «{active}».)"
+        else:
+            note = (f"(This file was saved as #{it['id']} in the notebook 'Yuklangan fayllar'. If its content "
+                    "clearly belongs to an existing notebook or a topic such as Serverlar or Mashinalar, move it "
+                    "there with library_update and mention it in one short line.)")
+        content.insert(0, {"type": "text", "text": note})
     except Exception:
         log.exception("Yuklangan faylni kutubxonaga saqlab bo'lmadi")
 
@@ -1273,7 +1611,7 @@ BOT_COMMANDS = [
     ("haiku", "⚡ Doim Haiku 5.5 (eng tez)"),
     ("stats", "💰 Sarflangan pul (taxminiy)"),
     ("id", "🆔 Telegram ID ingiz"),
-    ("kutubxona", "📚 Kutubxona (saqlangan jadval va fayllar)"),
+    ("daftarlar", "📓 Daftarlar — mavzular bo'yicha suhbat va fayllar"),
     ("start", "👋 Bosh menyu"),
 ]
 
@@ -1300,6 +1638,16 @@ async def post_init(app: Application) -> None:
         log.info("Menyu va tavsif o'rnatildi (@%s)", app.bot.username)
     except Exception:
         log.exception("Menyu o'rnatishda xato")
+    for aid in ADMIN_IDS:  # adminlarga menyuda /admin ham ko'rinadi
+        try:
+            await app.bot.set_my_commands(BOT_COMMANDS + [("admin", "👑 Admin panel: kim kirgan, kim qancha sarflagan")],
+                                          scope=BotCommandScopeChat(aid))
+        except Exception as e:
+            log.info("Admin menyusi o'rnatilmadi (%s): %s", aid, e)
+    try:
+        await ADMIN.ensure(app.bot)
+    except Exception:
+        log.exception("Admin statistikasi yuklanmadi")
 
     # Render tekin tarifida server 15 daqiqa so'rov kelmasa uxlaydi.
     # Bot har 10 daqiqada o'z manziliga murojaat qilib, serverni uyg'oq tutadi.
@@ -1340,15 +1688,18 @@ def main() -> None:
         .token(TELEGRAM_BOT_TOKEN)
         .concurrent_updates(True)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("new", new_chat))
     app.add_handler(CommandHandler(["auto", "sonnet", "haiku"], set_mode))
     app.add_handler(CommandHandler("stats", stats))
-    app.add_handler(CommandHandler(["kutubxona", "biblioteka", "library"], library_cmd))
+    app.add_handler(CommandHandler(["daftarlar", "daftar", "kutubxona", "biblioteka", "library", "notebook"], library_cmd))
+    app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("id", my_id))
     COMMAND_FUNCS.update({"start": start, "new": new_chat, "stats": stats, "id": my_id, "kutubxona": library_cmd,
+                          "daftarlar": library_cmd, "daftar": library_cmd, "admin": admin_cmd,
                           "auto": None, "sonnet": None, "haiku": None})
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
