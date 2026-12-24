@@ -15,7 +15,7 @@ import time
 from collections import defaultdict
 
 from telegram import InputMediaDocument
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 
 log = logging.getLogger("claude-bot.library")
 
@@ -60,7 +60,16 @@ class Library:
             return st
         st = {"items": [], "msg_id": None, "next": 1, "loaded": True, "notebooks": {}, "active": None}
         try:
-            chat = await bot.get_chat(chat_id)
+            for attempt in range(3):
+                try:
+                    chat = await bot.get_chat(chat_id)
+                    break
+                except (BadRequest, Forbidden):
+                    raise
+                except TelegramError:  # vaqtinchalik tarmoq xatosi
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(1 + attempt)
             pm = chat.pinned_message
             if pm and pm.document and pm.document.file_name == INDEX_NAME and pm.from_user and pm.from_user.id == bot.id:
                 f = await pm.document.get_file()
@@ -74,8 +83,11 @@ class Library:
                     st["admin"] = saved["admin"]
                 st["msg_id"] = pm.message_id
                 log.info("Kutubxona yuklandi: chat=%s, %d ta yozuv", chat_id, len(st["items"]))
-        except (TelegramError, ValueError) as e:
+        except (BadRequest, Forbidden, ValueError) as e:
             log.warning("Kutubxonani yuklab bo'lmadi (chat=%s): %s", chat_id, e)
+        # Boshqa tarmoq xatolari yuqoriga chiqadi: aks holda bo'sh ro'yxat saqlangan ma'lumot ustiga yozilardi
+        if chat_id in self.data:  # shu orada boshqa so'rov yuklab bo'lgan
+            return self.data[chat_id]
         self.data[chat_id] = st
         return st
 

@@ -4,6 +4,7 @@ Ma'lumot birinchi adminning shaxsiy chatidagi qadalgan ro'yxat (kutubxona.json) 
 Render qayta yonsa ham yo'qolmaydi. Tez-tez yozmaslik uchun o'zgarishlar 1 daqiqada bir saqlanadi.
 """
 
+import asyncio
 import logging
 import os
 import time
@@ -23,6 +24,7 @@ class AdminStats:
     def __init__(self):
         self.data: dict | None = None
         self.bot = None
+        self.access_lock = asyncio.Lock()
         self._buf: dict[int, float] = {}   # yuklanmasdan oldin kelgan xarajatlar
 
     @property
@@ -38,6 +40,37 @@ class AdminStats:
             for uid, cost in buf.items():
                 self.add_cost(uid, cost)
         return self.data or {"users": {}}
+
+    # ---------------------------------------------------------------- ruxsatlar
+    # data["access"][uid] = {status: pending|ok|no, name, username, msgs: {admin: xabar_id}, by, at}
+    def _access(self) -> dict:
+        acc = self.data.get("access")
+        if acc is None:
+            # Birinchi ishga tushish: avvaldan ishlatayotganlarga ruxsat saqlanib qoladi
+            acc = self.data["access"] = {
+                k: {"status": "ok", "name": u.get("name", ""), "username": u.get("username", ""), "msgs": {}}
+                for k, u in self.data["users"].items()}
+            self._save_soon()
+        return acc
+
+    def access(self, uid: int) -> dict | None:
+        return self._access().get(str(uid)) if self.data is not None else None
+
+    def access_status(self, uid: int) -> str | None:
+        return (self.access(uid) or {}).get("status")
+
+    def add_request(self, user) -> dict:
+        rec = self._access()[str(user.id)] = {
+            "status": "pending", "name": (user.full_name or "Nomsiz")[:60],
+            "username": user.username or "", "msgs": {}}
+        return rec
+
+    async def save_now(self) -> None:
+        try:
+            await LIBRARY.persist(self.bot, self.chat)
+        except Exception:
+            log.exception("Ruxsatlar darhol saqlanmadi - keyinroq qayta uriniladi")
+            self._save_soon()
 
     def _user(self, uid: int) -> dict:
         users = self.data["users"]

@@ -326,13 +326,16 @@ def record_usage(model: str, usage) -> None:
 
 
 def blocked(update: Update) -> bool:
-    return bool(update.effective_user and update.effective_user.id in BLOCKED_USERS)
+    u = update.effective_user
+    return bool(u and not is_admin(u.id) and (u.id in BLOCKED_USERS or ADMIN.access_status(u.id) == "no"))
 
 
 def allowed(update: Update) -> bool:
-    if blocked(update):
+    """Adminlar va adminlardan biri ruxsat bergan odamlar. Ruxsat holati noma'lum bo'lsa - yo'q."""
+    user = update.effective_user
+    if not user or blocked(update):
         return False
-    return not ALLOWED_USERS or (update.effective_user and update.effective_user.id in ALLOWED_USERS)
+    return is_admin(user.id) or user.id in ALLOWED_USERS or ADMIN.access_status(user.id) == "ok"
 
 
 def strip_old_media(history: list, keep_turns: int = 1) -> list:
@@ -842,9 +845,123 @@ async def deny(update: Update) -> None:
         if blocked(update):
             await update.effective_message.reply_text(BLOCKED_TEXT)
             return
+        await request_access(update, update.effective_message.get_bot())
+    elif not blocked(update):
         await update.effective_message.reply_text(
-            f"🔒 Bu shaxsiy bot. Sizning ID: {update.effective_user.id}"
-        )
+            "🔒 Botni ishlatish uchun avval menga shaxsiy chatda /start yozib, ruxsat oling.")
+
+
+# ------------------------------------------------------------------- ruxsat so'rash
+def tashkent_now() -> str:
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=5))).strftime("%d.%m %H:%M")
+
+
+def access_card(uid: int, rec: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Adminlarga boradigan xabar: ikkala adminda ham doim bir xil ko'rinadi."""
+    uname = f" @{html.escape(rec['username'])}" if rec.get("username") else ""
+    who = f"👤 <b>{html.escape(rec.get('name') or 'Nomsiz')}</b>{uname}\n🆔 <code>{uid}</code>"
+    by = f"{html.escape(rec.get('by', ''))} · {rec.get('at', '')}"
+    if rec["status"] == "pending":
+        return f"🔔 <b>Botga ruxsat so'ralmoqda</b>\n\n{who}", InlineKeyboardMarkup([[
+            _btn("✅ Ruxsat berish", f"acc:ok:{uid}"), _btn("🚫 Rad etish", f"acc:no:{uid}")]])
+    if rec["status"] == "ok":
+        return f"✅ <b>Ruxsat berildi</b>\n\n{who}\n\n👑 Tasdiqladi: {by}", InlineKeyboardMarkup([[
+            _btn("🚫 Ruxsatni bekor qilish", f"acc:no2:{uid}")]])
+    return f"🚫 <b>Ruxsat berilmadi</b>\n\n{who}\n\n👑 Rad etdi: {by}", InlineKeyboardMarkup([[
+        _btn("✅ Ruxsat berish", f"acc:ok2:{uid}")]])
+
+
+async def sync_access_cards(bot, uid: int, rec: dict) -> None:
+    """Hamma admindagi xabarni bir vaqtda yangilaydi; xabari yo'q adminga yangisini yuboradi."""
+    text, kb = access_card(uid, rec)
+
+    async def one(aid: int) -> None:
+        for _ in range(2):
+            mid = rec["msgs"].get(str(aid))
+            try:
+                if mid:
+                    await bot.edit_message_text(text, chat_id=aid, message_id=mid, parse_mode=ParseMode.HTML, reply_markup=kb)
+                else:
+                    m = await bot.send_message(aid, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                    rec["msgs"][str(aid)] = m.message_id
+                return
+            except RetryAfter as e:
+                wait = e.retry_after
+                await asyncio.sleep((wait.total_seconds() if isinstance(wait, dt.timedelta) else wait) + 0.5)
+            except BadRequest as e:
+                if "not modified" in str(e).lower() or not mid:
+                    return
+                rec["msgs"].pop(str(aid), None)  # admin xabarni o'chirgan - yangisini yuboramiz
+            except TelegramError as e:
+                log.warning("Adminga (%s) xabar bormadi: %s", aid, e)
+                return
+
+    await asyncio.gather(*(one(aid) for aid in ADMIN_IDS))
+
+
+async def request_access(update: Update, bot) -> None:
+    user, msg = update.effective_user, update.effective_message
+    try:
+        await ADMIN.ensure(bot)
+    except Exception:
+        log.exception("Ruxsatlar ro'yxati yuklanmadi")
+        await msg.reply_text("⚠️ Vaqtinchalik nosozlik. Bir daqiqadan keyin qayta yozing.")
+        return
+    async with ADMIN.access_lock:
+        if allowed(update):  # shu orada ruxsat berilgan yoki ro'yxat endi yuklandi
+            await msg.reply_text("✅ Sizga ruxsat bor. Xabaringizni qayta yuboring.")
+            return
+        if blocked(update):
+            await msg.reply_text(BLOCKED_TEXT)
+            return
+        rec = ADMIN.access(user.id)
+        first = rec is None
+        if first:
+            rec = ADMIN.add_request(user)
+        if len(rec["msgs"]) < len(ADMIN_IDS):
+            await sync_access_cards(bot, user.id, rec)
+            await ADMIN.save_now()
+    if first:
+        await msg.reply_text("👋 Salom! Bu botdan foydalanish uchun ruxsat kerak.\n\n"
+                             "⏳ So'rovingiz adminlarga yuborildi. Ruxsat berilishi bilan shu yerga xabar keladi.")
+    else:
+        await msg.reply_text("⏳ So'rovingiz hali ko'rib chiqilmoqda. Ruxsat berilishi bilan xabar keladi.")
+
+
+async def on_access_button(q, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
+    if not is_admin(q.from_user.id):
+        await q.answer("🔒 Faqat admin uchun", show_alert=True)
+        return
+    _, action, raw = data.split(":")
+    uid, status, change = int(raw), action[:2], action.endswith("2")
+    bot = context.bot
+    await ADMIN.ensure(bot)
+    async with ADMIN.access_lock:
+        rec = ADMIN.access(uid)
+        if not rec:
+            await q.answer("So'rov topilmadi", show_alert=True)
+            return
+        if rec["status"] == status or (rec["status"] != "pending" and not change):
+            # Ikkinchi admin ulgurgan: uning qarori tasodifan almashib ketmasin
+            done = "ruxsat bergan" if rec["status"] == "ok" else "rad etgan"
+            await q.answer(f"Bu so'rovga allaqachon javob berilgan: {rec.get('by', 'admin')} {done}."[:190], show_alert=True)
+            await sync_access_cards(bot, uid, rec)
+            return
+        admin = q.from_user
+        rec.update(status=status, at=tashkent_now(),
+                   by=(admin.full_name or "Admin")[:60] + (f" (@{admin.username})" if admin.username else ""))
+        await q.answer("✅ Ruxsat berildi" if status == "ok" else "🚫 Ruxsat berilmadi")
+
+        async def tell_user() -> None:
+            try:
+                await bot.send_message(uid, "✅ <b>Sizga ruxsat berildi!</b>\nEndi botdan foydalanishingiz mumkin — "
+                                            "savolingizni yozing yoki /start ni bosing."
+                                       if status == "ok" else BLOCKED_TEXT, parse_mode=ParseMode.HTML)
+            except TelegramError as e:
+                log.warning("Foydalanuvchiga (%s) xabar bormadi: %s", uid, e)
+
+        await asyncio.gather(sync_access_cards(bot, uid, rec), tell_user())
+        await ADMIN.save_now()
 
 
 # -------------------------------------------------------------------- buyruqlar
@@ -951,7 +1068,7 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     if not allowed(update):
-        await q.answer(BLOCKED_TEXT if blocked(update) else "🔒 Ruxsat yo'q", show_alert=True)
+        await q.answer(BLOCKED_TEXT if blocked(update) else "🔒 Ruxsat yo'q. /start yozib, ruxsat so'rang.", show_alert=True)
         return
     chat_id = q.message.chat_id
     data = q.data or ""
@@ -974,6 +1091,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await on_notebook_button(q, context, data)
     elif data.startswith("lib:"):
         await on_library_button(q, context, data)
+    elif data.startswith("acc:"):
+        await on_access_button(q, context, data)
     elif data == "adm:refresh":
         await on_admin_refresh(q, context)
     else:
@@ -1031,23 +1150,13 @@ pending_input: dict[int, tuple[str, str | None, float]] = {}  # chat -> (amal, d
 
 
 async def track_user(bot, user, count_message: bool = True) -> None:
-    """Admin statistikasi: kim yozgani. Yangi odam bo'lsa adminlarga xabar beradi."""
+    """Admin statistikasi: kim yozgani."""
     if not user or user.is_bot:
         return
     try:
-        new = await ADMIN.touch(bot, user, count_message)
+        await ADMIN.touch(bot, user, count_message)
     except Exception:
         log.exception("Foydalanuvchini yozib bo'lmadi")
-        return
-    if new and not is_admin(user.id):
-        uname = f" (@{html.escape(user.username)})" if user.username else ""
-        for aid in ADMIN_IDS:
-            try:
-                await bot.send_message(aid, f"🆕 <b>Yangi foydalanuvchi:</b> {html.escape(user.full_name or 'Nomsiz')}"
-                                            f"{uname}\n🆔 <code>{user.id}</code>\nHammasi: /admin",
-                                       parse_mode=ParseMode.HTML, disable_notification=True)
-            except Exception:
-                pass
 
 
 def _ago(ts: str) -> str:
@@ -1550,7 +1659,10 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def on_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_chat.type != ChatType.PRIVATE or not allowed(update):
+    if update.effective_chat.type != ChatType.PRIVATE:
+        return
+    if not allowed(update):
+        await deny(update)
         return
     emoji = update.message.sticker.emoji or "🙂"
     text = f"(The user sent a sticker: {emoji}. React naturally and briefly.)"
@@ -1754,8 +1866,6 @@ def main() -> None:
     if not os.getenv("ANTHROPIC_API_KEY"):
         raise SystemExit("ANTHROPIC_API_KEY topilmadi. .env faylini to'ldiring.")
     load_state()
-    if not ALLOWED_USERS:
-        log.warning("ALLOWED_USERS bo'sh - botdan HAMMA foydalana oladi!")
 
     app = (
         Application.builder()
