@@ -39,6 +39,7 @@ class AdminStats:
             buf, self._buf = self._buf, {}
             for uid, cost in buf.items():
                 self.add_cost(uid, cost)
+            self._access()  # ruxsatlar ro'yxati bot yonishi bilan tayyor bo'lsin
         return self.data or {"users": {}}
 
     # ---------------------------------------------------------------- ruxsatlar
