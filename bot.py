@@ -93,6 +93,11 @@ SHOW_MODEL = os.getenv("SHOW_MODEL", "1") == "1"
 ALLOWED_USERS = {
     int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x
 }
+# Bloklangan foydalanuvchilar (ID bo'yicha) - bot ularga javob bermaydi, pul sarflanmaydi
+BLOCKED_USERS = {
+    int(x) for x in os.getenv("BLOCKED_USERS", "7958909169").replace(" ", "").split(",") if x
+}
+BLOCKED_TEXT = "🔒 Botni ishlatishingiz uchun @FRONT_END16 ga yozing."
 MAX_HISTORY = int(os.getenv("MAX_HISTORY", "30"))
 DATA_FILE = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data"))) / "chats.json"
 
@@ -320,7 +325,13 @@ def record_usage(model: str, usage) -> None:
     t["requests"] += 1
 
 
+def blocked(update: Update) -> bool:
+    return bool(update.effective_user and update.effective_user.id in BLOCKED_USERS)
+
+
 def allowed(update: Update) -> bool:
+    if blocked(update):
+        return False
     return not ALLOWED_USERS or (update.effective_user and update.effective_user.id in ALLOWED_USERS)
 
 
@@ -828,6 +839,9 @@ def log_user(update: Update, kind: str) -> None:
 
 async def deny(update: Update) -> None:
     if update.effective_chat.type == ChatType.PRIVATE:
+        if blocked(update):
+            await update.effective_message.reply_text(BLOCKED_TEXT)
+            return
         await update.effective_message.reply_text(
             f"🔒 Bu shaxsiy bot. Sizning ID: {update.effective_user.id}"
         )
@@ -937,7 +951,7 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     if not allowed(update):
-        await q.answer("🔒 Ruxsat yo'q", show_alert=True)
+        await q.answer(BLOCKED_TEXT if blocked(update) else "🔒 Ruxsat yo'q", show_alert=True)
         return
     chat_id = q.message.chat_id
     data = q.data or ""
